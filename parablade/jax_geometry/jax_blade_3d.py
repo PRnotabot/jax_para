@@ -379,3 +379,59 @@ def generate_blade_grid_jax(
     
     return grid_final
 
+# -------------------------------------------------------------------------------------------------------------------- #
+# High-Level Interface
+# -------------------------------------------------------------------------------------------------------------------- #
+@partial(jax.jit, static_argnames=['N_u_interp', 'N_v_interp', 'p_dv', 'p_meridional', 'N_blade_sample', 'cascade_type_linear'])
+def get_blade_surface_jax(
+    design_variables,
+    u_query,
+    v_query,
+    N_u_interp,
+    N_v_interp,
+    p_dv,
+    p_meridional,
+    N_blade_sample,
+    cascade_type_linear
+):
+    """
+    Compute blade surface coordinates at arbitrary u_query, v_query points.
+    Backprop-compatible.
+    """
+    # 1. Generate the support grid
+    # Grid shape: (3, N_u_interp, N_v_interp)
+    # Corrected shape from generate_blade_grid_jax: 
+    # vmap(process_section)(v_sections) -> (N_v, 3, N_u)
+    # moveaxis(..., 0, 2) -> (3, N_u, N_v)
+    
+    grid = generate_blade_grid_jax(
+        design_variables,
+        N_u_interp=N_u_interp,
+        N_v_interp=N_v_interp,
+        p_dv=p_dv,
+        p_meridional=p_meridional,
+        N_blade_sample=N_blade_sample,
+        cascade_type_linear=cascade_type_linear
+    )
+    
+    # 2. Interpolate
+    # We use bilinear interpolation on the grid.
+    # We need unit-spaced grid for simple bilinear logic, i.e. x in [0, 1], y in [0, 1]
+    # The grid covers u=[0,1], v=[0,1].
+    # u_query and v_query are in [0,1].
+    
+    # Grid coordinates
+    u_grid_vals = jnp.linspace(0, 1, N_u_interp)
+    v_grid_vals = jnp.linspace(0, 1, N_v_interp)
+    
+    # Vectorized interpolation
+    # bilinear_interpolation_jax handles arrays
+    
+    # x component
+    x_surf = bilinear_interpolation_jax(u_grid_vals, v_grid_vals, grid[0], u_query, v_query, N_u_interp, N_v_interp)
+    y_surf = bilinear_interpolation_jax(u_grid_vals, v_grid_vals, grid[1], u_query, v_query, N_u_interp, N_v_interp)
+    z_surf = bilinear_interpolation_jax(u_grid_vals, v_grid_vals, grid[2], u_query, v_query, N_u_interp, N_v_interp)
+    
+    return jnp.stack([x_surf, y_surf, z_surf], axis=0) # (3, N_query)
+
+

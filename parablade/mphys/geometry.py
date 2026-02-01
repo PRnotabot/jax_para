@@ -14,6 +14,14 @@ except ImportError:
     raise ImportError("OpenMDAO is required for ParaBlade MPhys integration. "
                       "Install with: pip install openmdao")
 
+try:
+    import jax
+    import jax.numpy as jnp
+    from parablade.jax_geometry.jax_blade_3d import get_blade_surface_jax
+except ImportError:
+    jax = None
+    print("Warning: JAX not found. ParaBlade AD features will be disabled.")
+
 if TYPE_CHECKING:
     from parablade.blade_3D import Blade3D
 
@@ -110,6 +118,14 @@ class ParaBladeGeometry(om.ExplicitComponent):
         # Cache for sensitivity computation
         self._cached_sensitivity = None
         self._last_dv_values = None
+        
+        # JAX setup
+        self._use_jax = jax is not None
+        if self._use_jax:
+            # Pre-compile the JAX function and its VJP
+            # We don't need to explicitly jit here as the function is already jitted,
+            # but we prepare the function signature.
+            pass
 
         # Add inputs for each design variable
         for dv_name, n_cp in dv_info.items():
@@ -175,20 +191,23 @@ class ParaBladeGeometry(om.ExplicitComponent):
 
     def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode):
         """
-        Compute Jacobian-vector product using complex-step sensitivity.
-
-        Uses Blade3D.get_surface_sensitivity() for accurate derivatives.
+        Compute Jacobian-vector product using JAX reverse-mode AD.
+        Fallback to complex-step if JAX is unavailable.
         """
         if mode != 'rev':
             return
 
-        blade = self._blade
-
         if 'x_geometry' not in d_outputs:
             return
-
-        # Get the seed vector (adjoint)
+            
         seed = d_outputs['x_geometry']
+        
+        # Use JAX if available
+        if self._use_jax and self._blade.PARAMETRIZATION_TYPE == 'CAMBER_THICKNESS':
+            self._compute_jacvec_product_jax(inputs, d_inputs, seed)
+            return
+
+        blade = self._blade
 
         # Check if we need to recompute sensitivity
         needs_recompute = self._cached_sensitivity is None
@@ -229,6 +248,95 @@ class ParaBladeGeometry(om.ExplicitComponent):
                     dv_gradient[i_cp] = np.sum(sens * seed_reshaped)
 
             d_inputs[dv_name] += dv_gradient
+
+    def _compute_jacvec_product_jax(self, inputs, d_inputs, seed):
+        """JAX implementation of reverse pass."""
+        blade = self._blade
+        
+        # 1. Prepare Inputs
+        # -----------------
+        # Merge inputs with config to get full DVs
+        full_dvs = {}
+        for k, v in self._config.items():
+            # Skip non-DV config items? 
+            # We assume config contains default DV values.
+            # We convert to JAX arrays.
+            if isinstance(v, (list, np.ndarray, float, int)):
+                 full_dvs[k] = jnp.asarray(v)
+        
+        # Overwrite with active inputs
+        dv_keys_ordered = []
+        dv_vals_list = []
+        
+        # We need to construct a dictionary of JAX arrays for the function
+        # But jax.vjp needs to differentiate w.r.t specific args.
+        # If we pass a dict, JAX can differentiate w.r.t. dict values.
+        
+        for dv_name in self._dv_names:
+            full_dvs[dv_name] = jnp.asarray(inputs[dv_name])
+            
+        # 2. Call VJP
+        # -----------
+        # We define a wrapper that takes only the dict of DVs
+        
+        # Static Parameters
+        N_u_interp = 500 # Default
+        N_v_interp = blade.N_SECTIONS
+        p_dv = 3
+        p_meridional = 3
+        N_blade_sample = 10
+        cascade_type_linear = (blade.CASCADE_TYPE == 'LINEAR')
+        
+        u_query = jnp.asarray(blade.u)
+        v_query = jnp.asarray(blade.v)
+        
+        def func_to_diff(dvs):
+            coords = get_blade_surface_jax(
+                dvs,
+                u_query, v_query,
+                N_u_interp, N_v_interp,
+                p_dv, p_meridional, N_blade_sample,
+                cascade_type_linear
+            )
+            # Flatten to match seed
+            # OM coords are (x1, y1, z1, x2, y2, z2...) order='C' ? 
+            # ParaBladeGeometry outputs val.flatten(order='C').
+            # Val is (3, N).
+            # Flatten 'C': x1, y1, z1, x2, y2, z2... No.
+            # (3, N) 'C' flatten: row0, row1, row2.
+            # i.e. All X, then All Y, then All Z.
+            # Let's check compute(): outputs['x'] = coords.flatten(order='C').
+            # coords is (3, N). 
+            # So it is [x_0, x_1, ... x_N, y_0, ..., z_N].
+            
+            return coords.flatten(order='C')
+
+        # VJP
+        # We only pass full_dvs. JAX will return gradients for ALL keys in full_dvs.
+        # We only care about the ones in d_inputs.
+        
+        # primals, vjp_fun = jax.vjp(func_to_diff, full_dvs)
+        # But full_dvs contains non-differentiable stuff? (strings?)
+        # Filter full_dvs to only numeric arrays.
+        
+        active_dvs = {k: v for k, v in full_dvs.items() if isinstance(v, (jax.Array, np.ndarray, float))}
+        
+        # We need to capture the non-active ones?
+        # get_blade_surface_jax takes `design_variables` dict.
+        # We pass active_dvs. If some keys are missing (strings), hopefully they aren't used in calculation.
+        # Strings in config: CASCADE_TYPE etc. are handled by statics or not used in numerical ops.
+        # get_blade_surface_jax uses `design_variables['x_leading']` etc.
+        
+        _, vjp_fun = jax.vjp(func_to_diff, active_dvs)
+        
+        # Backprop
+        d_dvs_all = vjp_fun(jnp.asarray(seed))[0]
+        
+        # 3. Accumulated Gradients
+        # ------------------------
+        for dv_name in self._dv_names:
+            if dv_name in d_inputs and dv_name in d_dvs_all:
+                d_inputs[dv_name] += np.array(d_dvs_all[dv_name])
 
 
 class CamberlineComponent(om.ExplicitComponent):
